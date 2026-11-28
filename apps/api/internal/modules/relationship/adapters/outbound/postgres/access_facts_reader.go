@@ -67,11 +67,29 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 					AND id = $3	
 			),
 			permission_flags.has_resource_access,
-			permission_flags.has_resource_admin
+			permission_flags.has_resource_admin,
+			EXISTS (
+				SELECT 1
+				FROM rebac_resources AS r
+				JOIN  active_actor AS actor
+					ON actor.id = r.owner_membership_id
+				WHERE r.organization_id = $2
+					AND r.id = $3
+			) AS is_direct_owner,
+			ARRAY(
+				SELECT rel.relation::TEXT
+				FROM rebac_relationships AS rel
+				JOIN active_actor AS actor
+					ON actor.id = rel.subject_membership_id
+				WHERE rel.organization_id = $2
+					AND rel.resource_id = $3
+				ORDER BY rel.relation
+			) AS direct_relations
 		FROM permission_flags
 	`
 
 	var facts domain.AccessFacts
+	var relations []string
 
 	err := a.pool.QueryRow(
 		ctx,
@@ -86,10 +104,24 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		&facts.ResourceExists,
 		&facts.HasResourceAccess,
 		&facts.HasResourceAdmin,
+		&facts.IsDirectOwner,
+		&relations,
 	)
 
 	if err != nil {
 		return domain.AccessFacts{}, fmt.Errorf("read base access facts: %w", err)
+	}
+
+	facts.DirectRelations = make([]domain.Relation, 0, len(relations))
+
+	for _, value := range relations {
+		relation := domain.Relation(value)
+
+		if !relation.Grantable() {
+			return domain.AccessFacts{}, fmt.Errorf("unexpected direct relation %q: %w", value, domain.ErrInvalidRelation)
+		}
+
+		facts.DirectRelations = append(facts.DirectRelations, relation)
 	}
 
 	return facts, nil
