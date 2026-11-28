@@ -39,12 +39,14 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		permission_flags AS (
 			SELECT
 				COALESCE(
-					BOOL_OR(rp.permission_code = $4)
+					BOOL_OR(rp.permission_code = $4),
+					FALSE
 				) AS has_resource_access,
 
 				COALESCE(
-					BOOL_OR(rp.permission_code = $5)
-				) AS has_resource_admin,
+					BOOL_OR(rp.permission_code = $5),
+					FALSE
+				) AS has_resource_admin
 			FROM active_actor AS a
 			JOIN membership_roles AS mr
 				ON mr.organization_id = $2
@@ -56,9 +58,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		SELECT
 			EXISTS (
 				SELECT 1
-				FROM rebac_resources
-				WHERE organization_id = $2
-					AND id = $3
+				FROM active_actor
 			),
 			EXISTS (
 				SELECT 1
@@ -67,7 +67,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 					AND id = $3	
 			),
 			permission_flags.has_resource_access,
-			permission_flags.has_resource_admin,
+			permission_flags.has_resource_admin
 		FROM permission_flags
 	`
 
