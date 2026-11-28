@@ -25,7 +25,7 @@ func NewAccessFactsReader(pool *pgxpool.Pool) *AccessFactsReader {
 
 func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.UUID, organizationID uuid.UUID, resourceID uuid.UUID) (domain.AccessFacts, error) {
 	const query = `
-		WITH active_actor AS (
+		WITH RECURSIVE active_actor AS (
 			SELECT
 				m.id
 			FROM organization_memberships AS m
@@ -54,7 +54,53 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 			JOIN role_permissions AS rp
 				ON rp.organization_id = mr.organization_id
 				AND rp.role_id = mr.role_id
+		),
+		ancestor_chain AS (
+			SELECT
+				r.id,
+				r.parent_resource_id,
+				r.resource_type,
+				0 AS depth,
+				ARRAY[r.id] AS visited,
+				FALSE AS has_cycle,
+				FALSE AS invalid_parent_type
+			FROM rebac_resources AS r
+			WHERE r.organization_id = $2
+				AND r.id = $3
+
+			UNION ALL
+			
+			SELECT
+				parent.id,
+				parent.parent_resource_id,
+				parent.resource_type,
+				chain.depth + 1,
+				chain.visited || parent.id,
+				parent.id = ANY(chain.visited),
+				NOT (
+					chain.resource_type IN ('folder', 'document')
+					AND parent.resource_type IN ('project', 'folder')
+				)
+			FROM ancestor_chain AS chain
+			JOIN rebac_resources AS parent
+				ON parent.organization_id = $2
+				AND parent.id = chain.parent_resource_id
+			WHERE chain.depth <= $6
+				AND NOT chain.has_cycle
+		),
+		hierarchy_check AS (
+			SELECT
+				COALESCE(
+					BOOL_OR(has_cycle OR invalid_parent_type),
+					FALSE
+				) AS invalid_graph,
+				COALESCE(
+					BOOL_OR(depth > $6),
+					FALSE
+				) AS depth_exceeded
+			FROM ancestor_chain
 		)
+
 		SELECT
 			EXISTS (
 				SELECT 1
@@ -75,7 +121,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 					ON actor.id = r.owner_membership_id
 				WHERE r.organization_id = $2
 					AND r.id = $3
-			) AS is_direct_owner,
+			),
 			ARRAY(
 				SELECT rel.relation::TEXT
 				FROM rebac_relationships AS rel
@@ -84,12 +130,17 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 				WHERE rel.organization_id = $2
 					AND rel.resource_id = $3
 				ORDER BY rel.relation
-			) AS direct_relations
+			),
+			hierarchy_check.invalid_graph,
+			hierarchy_check.depth_exceeded
 		FROM permission_flags
+		CROSS JOIN hierarchy_check
 	`
 
 	var facts domain.AccessFacts
 	var relations []string
+	var invalidGraph bool
+	var depthExceeded bool
 
 	err := a.pool.QueryRow(
 		ctx,
@@ -99,6 +150,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		resourceID,
 		authorizationdomain.PermissionResourceAccess,
 		authorizationdomain.PermissionResourceAdmin,
+		domain.MaxHierarchyDepth,
 	).Scan(
 		&facts.ActiveMember,
 		&facts.ResourceExists,
@@ -106,10 +158,20 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		&facts.HasResourceAdmin,
 		&facts.IsDirectOwner,
 		&relations,
+		&invalidGraph,
+		&depthExceeded,
 	)
 
 	if err != nil {
 		return domain.AccessFacts{}, fmt.Errorf("read base access facts: %w", err)
+	}
+
+	if invalidGraph {
+		return domain.AccessFacts{}, fmt.Errorf("invalid resource ancestor graph %w", domain.ErrInvalidParent)
+	}
+
+	if depthExceeded {
+		return domain.AccessFacts{}, fmt.Errorf("resource hierarchy exceeds maximum depth: %w", domain.ErrInvalidHierarchyDepth)
 	}
 
 	facts.DirectRelations = make([]domain.Relation, 0, len(relations))

@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -347,4 +348,124 @@ func TestReBACDirectRelationshipFacts(t *testing.T) {
 	if err != nil || allowed {
 		t.Fatalf("revoked member must not read: %v", err)
 	}
+}
+
+func TestReBACAncestorHierarchyValidation(t *testing.T) {
+	ctx, pool, input := setupRoleAssignment(t)
+
+	var ownerMembershipID uuid.UUID
+
+	err := pool.QueryRow(
+		ctx,
+		`SELECT id FROM organization_memberships
+         WHERE organization_id = $1
+           AND user_id = $2`,
+		input.OrganizationID,
+		input.ActorUserID,
+	).Scan(&ownerMembershipID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertResource := func(
+		kind string,
+		parent any,
+	) uuid.UUID {
+		t.Helper()
+
+		var id uuid.UUID
+
+		err := pool.QueryRow(
+			ctx,
+			`INSERT INTO rebac_resources (
+                organization_id,
+                resource_type,
+                external_key,
+                parent_resource_id,
+                owner_membership_id
+            ) VALUES ($1, $2, $3, $4, $5)
+            RETURNING id`,
+			input.OrganizationID,
+			kind,
+			uuid.NewString(),
+			parent,
+			ownerMembershipID,
+		).Scan(&id)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	project := insertResource("project", nil)
+	reader := relationshippostgres.NewAccessFactsReader(pool)
+
+	t.Run("valid hierarchy", func(t *testing.T) {
+		folder := insertResource("folder", project)
+		document := insertResource("document", folder)
+
+		_, err := reader.ReadForActor(
+			ctx,
+			input.ActorUserID,
+			input.OrganizationID,
+			document,
+		)
+
+		if err != nil {
+			t.Fatalf("valid hierarchy rejected: %v", err)
+		}
+	})
+
+	t.Run("cycle rejected", func(t *testing.T) {
+		folderA := insertResource("folder", project)
+		folderB := insertResource("folder", folderA)
+
+		// Simulate malformed data inserted by a privileged writer.
+		_, err := pool.Exec(
+			ctx,
+			`UPDATE rebac_resources
+             SET parent_resource_id = $1
+             WHERE organization_id = $2 AND id = $3`,
+			folderB,
+			input.OrganizationID,
+			folderA,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = reader.ReadForActor(
+			ctx,
+			input.ActorUserID,
+			input.OrganizationID,
+			folderB,
+		)
+
+		if !errors.Is(err, relationshipdomain.ErrInvalidParent) {
+			t.Fatalf("expected cycle rejection, got %v", err)
+		}
+	})
+
+	t.Run("depth nine rejected", func(t *testing.T) {
+		current := project
+
+		for range relationshipdomain.MaxHierarchyDepth + 1 {
+			current = insertResource("folder", current)
+		}
+
+		_, err := reader.ReadForActor(
+			ctx,
+			input.ActorUserID,
+			input.OrganizationID,
+			current,
+		)
+
+		if !errors.Is(
+			err,
+			relationshipdomain.ErrInvalidHierarchyDepth,
+		) {
+			t.Fatalf("expected depth rejection, got %v", err)
+		}
+	})
 }
