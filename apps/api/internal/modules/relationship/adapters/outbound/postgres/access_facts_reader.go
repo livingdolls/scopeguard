@@ -60,6 +60,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 				r.id,
 				r.parent_resource_id,
 				r.resource_type,
+				r.owner_membership_id,
 				0 AS depth,
 				ARRAY[r.id] AS visited,
 				FALSE AS has_cycle,
@@ -74,6 +75,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 				parent.id,
 				parent.parent_resource_id,
 				parent.resource_type,
+				parent.owner_membership_id,
 				chain.depth + 1,
 				chain.visited || parent.id,
 				parent.id = ANY(chain.visited),
@@ -132,7 +134,26 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 				ORDER BY rel.relation
 			),
 			hierarchy_check.invalid_graph,
-			hierarchy_check.depth_exceeded
+			hierarchy_check.depth_exceeded,
+			ARRAY(
+				SELECT rel.relation::TEXT AS relation
+				FROM ancestor_chain AS chain
+				JOIN rebac_relationships AS rel
+					ON rel.organization_id = $2
+					AND rel.resource_id = chain.id
+				JOIN active_actor AS actor
+					ON actor.id = rel.subject_membership_id
+				WHERE chain.depth > 0
+
+				UNION
+
+				SELECT 'owner'::TEXT AS relation
+				FROM ancestor_chain AS chain
+				JOIN active_actor AS actor
+					ON actor.id = chain.owner_membership_id
+				WHERE chain.depth > 0
+				ORDER BY relation
+			) AS ancestor_relations
 		FROM permission_flags
 		CROSS JOIN hierarchy_check
 	`
@@ -141,6 +162,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 	var relations []string
 	var invalidGraph bool
 	var depthExceeded bool
+	var ancestorRelations []string
 
 	err := a.pool.QueryRow(
 		ctx,
@@ -160,6 +182,7 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		&relations,
 		&invalidGraph,
 		&depthExceeded,
+		&ancestorRelations,
 	)
 
 	if err != nil {
@@ -184,6 +207,18 @@ func (a *AccessFactsReader) ReadForActor(ctx context.Context, actorUserID uuid.U
 		}
 
 		facts.DirectRelations = append(facts.DirectRelations, relation)
+	}
+
+	facts.AncestorRelations = make([]domain.Relation, 0, len(ancestorRelations))
+
+	for _, value := range ancestorRelations {
+		relation := domain.Relation(value)
+
+		if !relation.Valid() {
+			return domain.AccessFacts{}, fmt.Errorf("unexpected ancestor relation %q: %w", value, domain.ErrInvalidRelation)
+		}
+
+		facts.AncestorRelations = append(facts.AncestorRelations, relation)
 	}
 
 	return facts, nil
