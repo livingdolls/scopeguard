@@ -468,6 +468,65 @@ func TestReBACAncestorHierarchyValidation(t *testing.T) {
 			t.Fatalf("expected depth rejection, got %v", err)
 		}
 	})
+
+	t.Run("maximum depth accepted", func(t *testing.T) {
+		current := project
+
+		for range relationshipdomain.MaxHierarchyDepth {
+			current = insertResource(
+				"folder",
+				current,
+			)
+		}
+
+		facts, err := reader.ReadForActor(
+			ctx,
+			input.ActorUserID,
+			input.OrganizationID,
+			current,
+		)
+
+		if err != nil {
+			t.Fatalf(
+				"maximum valid depth rejected: %v",
+				err,
+			)
+		}
+
+		if !facts.ResourceExists || !facts.IsDirectOwner {
+			t.Fatalf("unexpected facts: %+v", facts)
+		}
+	})
+
+	t.Run("document parent rejected", func(t *testing.T) {
+		document := insertResource(
+			"document",
+			project,
+		)
+
+		// Deliberately create invalid hierarchy.
+		folder := insertResource(
+			"folder",
+			document,
+		)
+
+		_, err := reader.ReadForActor(
+			ctx,
+			input.ActorUserID,
+			input.OrganizationID,
+			folder,
+		)
+
+		if !errors.Is(
+			err,
+			relationshipdomain.ErrInvalidParent,
+		) {
+			t.Fatalf(
+				"expected invalid parent error, got %v",
+				err,
+			)
+		}
+	})
 }
 
 func TestReBACAncestorRelationshipFacts(t *testing.T) {
@@ -728,4 +787,248 @@ func TestReBACAncestorRelationshipFacts(t *testing.T) {
 		true,
 		true,
 	)
+}
+
+func TestReBACTenantIsolation(t *testing.T) {
+	ctx, pool, input := setupRoleAssignment(t)
+
+	tenantA := input.OrganizationID
+
+	memberUserID := membershipUserID(
+		t,
+		pool,
+		tenantA,
+		input.MembershipID,
+	)
+
+	// The same user is a regular member in Tenant A
+	// but an organization owner in Tenant B.
+	tenantB := createRoleTestOrganization(
+		t,
+		pool,
+		memberUserID,
+	)
+
+	insertResource := func(
+		organizationID uuid.UUID,
+		ownerUserID uuid.UUID,
+		kind string,
+		parent any,
+	) uuid.UUID {
+		t.Helper()
+
+		var resourceID uuid.UUID
+
+		err := pool.QueryRow(
+			ctx,
+			`INSERT INTO rebac_resources (
+                organization_id,
+                resource_type,
+                external_key,
+                parent_resource_id,
+                owner_membership_id
+            )
+            SELECT $1, $2, $3, $4, m.id
+            FROM organization_memberships AS m
+            WHERE m.organization_id = $1
+              AND m.user_id = $5
+            RETURNING id`,
+			organizationID,
+			kind,
+			uuid.NewString(),
+			parent,
+			ownerUserID,
+		).Scan(&resourceID)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return resourceID
+	}
+
+	projectA := insertResource(
+		tenantA,
+		input.ActorUserID,
+		"project",
+		nil,
+	)
+
+	documentA := insertResource(
+		tenantA,
+		input.ActorUserID,
+		"document",
+		projectA,
+	)
+
+	projectB := insertResource(
+		tenantB,
+		memberUserID,
+		"project",
+		nil,
+	)
+
+	// Grant permissions only inside Tenant A.
+	_, err := pool.Exec(
+		ctx,
+		`INSERT INTO rebac_relationships (
+            organization_id,
+            resource_id,
+            subject_membership_id,
+            relation
+        )
+        VALUES
+            ($1, $2, $4, 'editor'),
+            ($1, $3, $4, 'viewer')`,
+		tenantA,
+		projectA,
+		documentA,
+		input.MembershipID,
+	)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := relationshippostgres.NewAccessFactsReader(pool)
+
+	tests := []struct {
+		name       string
+		actor      uuid.UUID
+		org        uuid.UUID
+		resource   uuid.UUID
+		want       relationshipdomain.AccessFacts
+		wantRead   bool
+		wantWrite  bool
+		wantManage bool
+	}{
+		{
+			name:     "member permissions remain tenant scoped",
+			actor:    memberUserID,
+			org:      tenantA,
+			resource: documentA,
+			want: relationshipdomain.AccessFacts{
+				ActiveMember:      true,
+				ResourceExists:    true,
+				HasResourceAccess: true,
+				DirectRelations: []relationshipdomain.Relation{
+					relationshipdomain.RelationViewer,
+				},
+				AncestorRelations: []relationshipdomain.Relation{
+					relationshipdomain.RelationEditor,
+				},
+			},
+			wantRead:  true,
+			wantWrite: true,
+		},
+		{
+			name:     "same user is owner in tenant B",
+			actor:    memberUserID,
+			org:      tenantB,
+			resource: projectB,
+			want: relationshipdomain.AccessFacts{
+				ActiveMember:      true,
+				ResourceExists:    true,
+				HasResourceAccess: true,
+				HasResourceAdmin:  true,
+				IsDirectOwner:     true,
+			},
+			wantRead:   true,
+			wantWrite:  true,
+			wantManage: true,
+		},
+		{
+			name:     "tenant B admin cannot access tenant A resource",
+			actor:    memberUserID,
+			org:      tenantB,
+			resource: documentA,
+			want: relationshipdomain.AccessFacts{
+				ActiveMember:      true,
+				HasResourceAccess: true,
+				HasResourceAdmin:  true,
+			},
+		},
+		{
+			name:     "tenant A member cannot access tenant B resource",
+			actor:    memberUserID,
+			org:      tenantA,
+			resource: projectB,
+			want: relationshipdomain.AccessFacts{
+				ActiveMember:      true,
+				HasResourceAccess: true,
+			},
+		},
+		{
+			name:     "tenant A owner is not a member of tenant B",
+			actor:    input.ActorUserID,
+			org:      tenantB,
+			resource: projectB,
+			want: relationshipdomain.AccessFacts{
+				ResourceExists: true,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			facts, err := reader.ReadForActor(
+				ctx,
+				tc.actor,
+				tc.org,
+				tc.resource,
+			)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if facts.ActiveMember != tc.want.ActiveMember ||
+				facts.ResourceExists != tc.want.ResourceExists ||
+				facts.HasResourceAccess != tc.want.HasResourceAccess ||
+				facts.HasResourceAdmin != tc.want.HasResourceAdmin ||
+				facts.IsDirectOwner != tc.want.IsDirectOwner ||
+				!slices.Equal(
+					facts.DirectRelations,
+					tc.want.DirectRelations,
+				) ||
+				!slices.Equal(
+					facts.AncestorRelations,
+					tc.want.AncestorRelations,
+				) {
+				t.Fatalf(
+					"unexpected facts:\nwant: %+v\ngot:  %+v",
+					tc.want,
+					facts,
+				)
+			}
+
+			actions := []struct {
+				action relationshipdomain.Action
+				want   bool
+			}{
+				{relationshipdomain.ActionRead, tc.wantRead},
+				{relationshipdomain.ActionWrite, tc.wantWrite},
+				{relationshipdomain.ActionShare, tc.wantManage},
+				{relationshipdomain.ActionDelete, tc.wantManage},
+				{relationshipdomain.ActionTransfer, tc.wantManage},
+			}
+
+			for _, action := range actions {
+				allowed, err := relationshipdomain.EvaluateAccess(
+					facts,
+					action.action,
+				)
+
+				if err != nil || allowed != action.want {
+					t.Fatalf(
+						"action %s: want %t, got %t, err=%v",
+						action.action,
+						action.want,
+						allowed,
+						err,
+					)
+				}
+			}
+		})
+	}
 }
