@@ -40,7 +40,7 @@ func (c *CheckResourceAccessService) Execute(ctx context.Context, input CheckRes
 		return false, domain.ErrInvalidAction
 	}
 
-	if input.ActorUserID != uuid.Nil || input.OrganizationID != uuid.Nil || input.ResourceID != uuid.Nil {
+	if input.ActorUserID == uuid.Nil || input.OrganizationID == uuid.Nil || input.ResourceID == uuid.Nil {
 		return false, nil
 	}
 
