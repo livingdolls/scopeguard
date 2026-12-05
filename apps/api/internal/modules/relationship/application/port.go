@@ -10,3 +10,7 @@ import (
 type AccessFactsReader interface {
 	ReadForActor(ctx context.Context, actorUserID uuid.UUID, organizationID uuid.UUID, resourceID uuid.UUID) (domain.AccessFacts, error)
 }
+
+type ResourceRegistrationRepository interface {
+	Register(ctx context.Context, command RegisterResourceCommand) (*domain.Resource, error)
+}
