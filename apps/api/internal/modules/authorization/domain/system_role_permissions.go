@@ -27,6 +27,7 @@ func DefaultSystemRolePermissions(slug string) []string {
 
 			PermissionResourceAccess,
 			PermissionResourceAdmin,
+			PermissionResourceCreate,
 		}
 
 	case RoleMember:

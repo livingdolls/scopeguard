@@ -81,9 +81,9 @@ func TestAuthorizationPermissionCatalogHTTP(t *testing.T) {
 
 	decodeAuthHTTPJSON(t, response, &catalog)
 
-	if len(catalog.Permissions) != 14 {
+	if len(catalog.Permissions) != 15 {
 		t.Fatalf(
-			"expected 14 catalog permissions, got %d",
+			"expected 15 catalog permissions, got %d",
 			len(catalog.Permissions),
 		)
 	}

@@ -9,9 +9,9 @@ func TestDefaultSystemRolePermissions(t *testing.T) {
 	owner := DefaultSystemRolePermissions(RoleOwner)
 	member := DefaultSystemRolePermissions(RoleMember)
 
-	if len(owner) != 14 {
+	if len(owner) != 15 {
 		t.Fatalf(
-			"expected 14 owner permissions, got %d",
+			"expected 15 owner permissions, got %d",
 			len(owner),
 		)
 	}
@@ -29,6 +29,10 @@ func TestDefaultSystemRolePermissions(t *testing.T) {
 
 	if !slices.Contains(owner, PermissionResourceAdmin) {
 		t.Fatal("owner must have resource admin")
+	}
+
+	if !slices.Contains(owner, PermissionResourceCreate) {
+		t.Fatal("owner must have resource create")
 	}
 
 	if !slices.Contains(member, PermissionResourceAccess) {
@@ -62,6 +66,7 @@ func TestDefaultSystemRolePermissions(t *testing.T) {
 		PermissionMemberRoleAssign,
 		PermissionOrganizationDelete,
 		PermissionResourceAdmin,
+		PermissionResourceCreate,
 	} {
 		if slices.Contains(member, forbidden) {
 			t.Fatalf(

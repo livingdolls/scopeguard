@@ -19,6 +19,7 @@ const (
 
 	PermissionResourceAccess = "resource:access"
 	PermissionResourceAdmin  = "resource:admin"
+	PermissionResourceCreate = "resource:create"
 )
 
 func BuiltInPermissionCodes() []string {
@@ -37,5 +38,6 @@ func BuiltInPermissionCodes() []string {
 		PermissionPermissionRead,
 		PermissionResourceAccess,
 		PermissionResourceAdmin,
+		PermissionResourceCreate,
 	}
 }
